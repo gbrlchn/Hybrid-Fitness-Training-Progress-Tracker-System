@@ -21,23 +21,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash('Enter a weight between 30 and 300 kg.');
         }
     } else {
-        $up = $pdo->prepare(
-            'INSERT INTO weekly_schedule (user_id, day_of_week, focus) VALUES (?,?,?)
-             ON DUPLICATE KEY UPDATE focus = VALUES(focus)'
-        );
-        foreach (WEEKDAYS as $d => $_) {
-            $focus = trim($_POST['focus'][$d] ?? '') ?: 'Rest';
-            $up->execute([$uid, $d, mb_substr($focus, 0, 100)]);
-        }
+        save_schedule($pdo, $uid, (array)($_POST['focus'] ?? []));
         flash('Weekly split updated.');
     }
     header('Location: dashboard.php'); exit;
 }
 
 // --- Weekly schedule -----------------------------------------------------------
-$stmt = $pdo->prepare('SELECT day_of_week, focus FROM weekly_schedule WHERE user_id = ?');
-$stmt->execute([$uid]);
-$schedule = array_column($stmt->fetchAll(), 'focus', 'day_of_week');
+$schedule = get_schedule($pdo, $uid);
 $today = (int)date('N');
 
 // --- Recent activity -----------------------------------------------------------
@@ -49,8 +40,8 @@ $recent = $stmt->fetchAll();
 $stmt = $pdo->prepare(
     "SELECT
        COUNT(DISTINCT CASE WHEN logged_on >= CURDATE() - INTERVAL 6 DAY THEN logged_on END) AS active_days_7,
-       COALESCE(SUM(CASE WHEN workout_type='running' AND logged_on >= CURDATE() - INTERVAL 6 DAY THEN distance_km END),0) AS km_7,
-       COALESCE(SUM(CASE WHEN workout_type='running' AND logged_on >= CURDATE() - INTERVAL 29 DAY THEN distance_km END),0) AS km_30,
+       COALESCE(SUM(CASE WHEN workout_type='cardio' AND logged_on >= CURDATE() - INTERVAL 6 DAY THEN duration_seconds END),0) / 60 AS cardio_min_7,
+       COALESCE(SUM(CASE WHEN workout_type='cardio' AND logged_on >= CURDATE() - INTERVAL 29 DAY THEN duration_seconds END),0) / 60 AS cardio_min_30,
        COALESCE(MAX(weight_kg),0) AS heaviest,
        COALESCE(SUM(CASE WHEN workout_type='calisthenics' AND logged_on >= CURDATE() - INTERVAL 29 DAY THEN sets*reps END),0) AS bw_reps_30
      FROM workout_logs WHERE user_id = ?"
@@ -61,8 +52,8 @@ $stats = $stmt->fetch();
 // --- Goal progress -----------------------------------------------------------
 $daysGoal = max(1, (int)$profile['days_per_week']);
 $daysPct  = min(100, (int)round($stats['active_days_7'] / $daysGoal * 100));
-$kmGoal   = (float)$profile['weekly_km_goal'];
-$kmPct    = $kmGoal > 0 ? min(100, (int)round($stats['km_7'] / $kmGoal * 100)) : 0;
+$cardioGoal = (int)$profile['weekly_cardio_min_goal'];
+$cardioPct  = $cardioGoal > 0 ? min(100, (int)round($stats['cardio_min_7'] / $cardioGoal * 100)) : 0;
 $cur      = (float)$profile['weight_kg'];
 $target   = $profile['target_weight_kg'] !== null ? (float)$profile['target_weight_kg'] : null;
 $wPct     = $target !== null ? weight_progress((float)$profile['start_weight_kg'], $cur, $target) : null;
@@ -74,9 +65,13 @@ $stmt = $pdo->prepare('SELECT workout_type, exercise_name, sets, reps, weight_kg
                        FROM workout_logs WHERE user_id = ? AND logged_on >= ?');
 $stmt->execute([$uid, date('Y-m-d', strtotime('-83 days'))]);
 $progressLogs = $stmt->fetchAll();
-$stmt = $pdo->prepare('SELECT COUNT(DISTINCT logged_on) AS d, COUNT(*) AS n, COALESCE(SUM(distance_km),0) AS km FROM workout_logs WHERE user_id = ?');
+$stmt = $pdo->prepare('SELECT COUNT(DISTINCT logged_on) AS d, COUNT(*) AS n, COALESCE(SUM(duration_seconds),0) / 60 AS cmin FROM workout_logs WHERE user_id = ?');
 $stmt->execute([$uid]);
-$pa = analyze_progress($progressLogs, $profile, $stmt->fetch());
+$totals = $stmt->fetch();
+$since  = $pdo->prepare('SELECT DATE(created_at) FROM users WHERE id = ?');
+$since->execute([$uid]);
+$totals['since'] = $since->fetchColumn() ?: null;                       // when the account was created
+$pa = analyze_progress($progressLogs, $profile, $totals);
 $zone = ZONE_META[$pa['zone']];
 
 $hour = (int)date('G');
@@ -88,8 +83,8 @@ include 'includes/header.php';
 <section class="hero">
   <div class="hero-text">
     <p class="eyebrow"><?= date('l, M j') ?> · <?= e(GOALS[$profile['goal_type']]) ?></p>
-    <h1><?= $greeting ?>, <?= e($_SESSION['username']) ?></h1>
-    <p class="focus">Today · <b><?= e($schedule[$today] ?? 'Rest') ?></b></p>
+    <h1><?= $greeting ?>, <?= e(display_name()) ?></h1>
+    <p class="focus">Today · <b><?= e($schedule[$today] ?? 'Not planned') ?></b></p>
     <a class="btn btn-accent" href="log_workout.php">Log workout</a>
   </div>
   <div class="ring" style="--p: <?= $daysPct ?>" role="img" aria-label="<?= (int)$stats['active_days_7'] ?> of <?= $daysGoal ?> training days">
@@ -160,10 +155,10 @@ foreach ($pa['cats'] as $key => $c) {
       <div class="bar"><i style="width: <?= $daysPct ?>%"></i></div>
     </div>
 
-    <?php if ($kmGoal > 0): ?>
+    <?php if ($cardioGoal > 0): ?>
     <div class="goal">
-      <div class="goal-head"><span>Running this week</span><b><?= number_format((float)$stats['km_7'], 1) ?> / <?= rtrim(rtrim(number_format($kmGoal, 1), '0'), '.') ?> km</b></div>
-      <div class="bar"><i style="width: <?= $kmPct ?>%"></i></div>
+      <div class="goal-head"><span>Cardio this week</span><b><?= (int)round($stats['cardio_min_7']) ?> / <?= $cardioGoal ?> min</b></div>
+      <div class="bar"><i style="width: <?= $cardioPct ?>%"></i></div>
     </div>
     <?php endif; ?>
 
@@ -191,7 +186,7 @@ foreach ($pa['cats'] as $key => $c) {
 </section>
 
 <section class="stats">
-  <div class="stat"><span>Run · 30 days</span><b><?= number_format((float)$stats['km_30'], 1) ?><small> km</small></b></div>
+  <div class="stat"><span>Cardio · 30 days</span><b><?= number_format((int)round($stats['cardio_min_30'])) ?><small> min</small></b></div>
   <div class="stat"><span>Bodyweight reps · 30 days</span><b><?= number_format((float)$stats['bw_reps_30']) ?></b></div>
   <div class="stat"><span>Heaviest lift</span><b><?= (float)$stats['heaviest'] ?><small> kg</small></b></div>
 </section>
@@ -202,7 +197,7 @@ foreach ($pa['cats'] as $key => $c) {
     <?php foreach (WEEKDAYS as $d => $name): ?>
       <div class="day <?= $d === $today ? 'today' : '' ?>">
         <small><?= $name ?></small>
-        <strong><?= e($schedule[$d] ?? 'Rest') ?></strong>
+        <strong <?= isset($schedule[$d]) ? '' : 'class="unset"' ?>><?= e($schedule[$d] ?? 'Not set') ?></strong>
       </div>
     <?php endforeach; ?>
   </div>
@@ -212,11 +207,12 @@ foreach ($pa['cats'] as $key => $c) {
       <?= csrf_field() ?><input type="hidden" name="form" value="schedule">
       <?php foreach (WEEKDAYS as $d => $name): ?>
         <label><?= $name ?>
-          <input name="focus[<?= $d ?>]" maxlength="100" value="<?= e($schedule[$d] ?? 'Rest') ?>">
+          <input name="focus[<?= $d ?>]" list="split-options" maxlength="100" value="<?= e($schedule[$d] ?? '') ?>" placeholder="Choose or type…" autocomplete="off">
         </label>
       <?php endforeach; ?>
       <button class="btn">Save split</button>
     </form>
+    <datalist id="split-options"><?php foreach (SPLIT_OPTIONS as $opt): ?><option value="<?= e($opt) ?>"><?php endforeach; ?></datalist>
   </details>
 </section>
 

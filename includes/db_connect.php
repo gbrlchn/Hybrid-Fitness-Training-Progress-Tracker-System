@@ -3,6 +3,9 @@
  * db_connect.php - PDO connection. Edit the constants for your environment.
  * Exposes $pdo (exceptions on error, real prepared statements).
  */
+const APP_TIMEZONE = 'Asia/Singapore';   // dates ("today", weekly counts) follow this timezone; change if you are elsewhere
+date_default_timezone_set(APP_TIMEZONE);
+
 const DB_HOST = 'localhost';
 const DB_NAME = 'hybrid_fitness';
 const DB_USER = 'root';
@@ -19,6 +22,7 @@ try {
             PDO::ATTR_EMULATE_PREPARES   => false,
         ]
     );
+    $pdo->exec("SET time_zone = '" . (new DateTime('now'))->format('P') . "'");   // make MySQL's CURDATE() agree with PHP
 } catch (PDOException $e) {
     error_log($e->getMessage());               // log details, never show them
     http_response_code(500);

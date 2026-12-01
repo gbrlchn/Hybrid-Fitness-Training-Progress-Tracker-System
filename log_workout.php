@@ -2,7 +2,7 @@
 /**
  * log_workout.php - log (or edit via ?id=) a session.
  * Calisthenics / weightlifting: any number of exercises per session ("+ Add exercise").
- * Running: one run (distance + duration; pace derived).
+ * Cardio: one session (activity + duration, optional distance; pace or speed is derived).
  */
 require_once 'includes/bootstrap.php';
 $uid = require_login();
@@ -31,7 +31,7 @@ function ex_row(array $r = []): string {
 }
 
 // Session-level fields + exercise rows (defaults, or the record being edited).
-$f = ['workout_type' => 'calisthenics', 'logged_on' => date('Y-m-d'), 'distance_km' => '',
+$f = ['workout_type' => 'calisthenics', 'logged_on' => date('Y-m-d'), 'activity' => 'Running', 'distance_km' => '',
       'dur_h' => '', 'dur_m' => '', 'dur_s' => '', 'notes' => ''];
 $exRows = [[]];
 
@@ -43,7 +43,7 @@ if ($editId) {
     $d = (int)$row['duration_seconds'];
     $f = array_merge($f, array_intersect_key($row, $f), [
         'dur_h' => $d ? intdiv($d, 3600) : '', 'dur_m' => $d ? intdiv($d % 3600, 60) : '', 'dur_s' => $d ? $d % 60 : '']);
-    if ($row['workout_type'] !== 'running') $exRows = [$row];
+    if ($row['workout_type'] === 'cardio') $f['activity'] = $row['exercise_name']; else $exRows = [$row];
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -86,12 +86,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $records[] = [$name, $sets, $reps, $wt, null, null];
         }
         if (!$records && !$errors) $errors[] = 'Add at least one exercise.';
-    } elseif ($type === 'running') {
-        $dist = filter_var($f['distance_km'], FILTER_VALIDATE_FLOAT);
+    } elseif ($type === 'cardio') {
+        $act  = $f['activity'];
+        $dist = null;
         $dur  = ((int)$f['dur_h'] * 3600) + ((int)$f['dur_m'] * 60) + (int)$f['dur_s'];
-        if ($dist === false || $dist <= 0 || $dist > 500) $errors[] = 'Distance must be above 0 and at most 500 km.';
-        if ($dur <= 0) $errors[] = 'Enter a duration.';
-        $records[] = ['Run', null, null, null, $dist, $dur];
+        if (!in_array($act, CARDIO_ACTIVITIES, true)) $errors[] = 'Choose a cardio activity.';
+        if ($dur <= 0 || $dur > 86400) $errors[] = 'Enter a duration (up to 24 hours).';
+        if ($f['distance_km'] !== '') {                    // distance is optional (jump rope, HIIT...)
+            $dist = filter_var($f['distance_km'], FILTER_VALIDATE_FLOAT);
+            if ($dist === false || $dist <= 0 || $dist > 500) $errors[] = 'Distance must be above 0 and at most 500 km (or leave it empty).';
+        }
+        $records[] = [$act, null, null, null, $dist, $dur];
     }
 
     if (!$errors) {
@@ -118,7 +123,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // Exercise names used before -> autocomplete.
-$stmt = $pdo->prepare("SELECT DISTINCT exercise_name FROM workout_logs WHERE user_id = ? AND workout_type <> 'running' ORDER BY exercise_name");
+$stmt = $pdo->prepare("SELECT DISTINCT exercise_name FROM workout_logs WHERE user_id = ? AND workout_type <> 'cardio' ORDER BY exercise_name");
 $stmt->execute([$uid]);
 $known = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
@@ -151,15 +156,20 @@ include 'includes/header.php';
   </div>
   <template id="ex-template"><?= ex_row() ?></template>
 
-  <!-- Running -->
-  <div class="group" data-types="running">
-    <label>Distance (km) <input type="number" name="distance_km" min="0" step="0.01" value="<?= e($f['distance_km']) ?>"></label>
+  <!-- Cardio -->
+  <div class="group" data-types="cardio">
+    <label>Activity
+      <select name="activity">
+        <?php foreach (CARDIO_ACTIVITIES as $a): ?><option <?= $f['activity'] === $a ? 'selected' : '' ?>><?= e($a) ?></option><?php endforeach; ?>
+      </select>
+    </label>
     <div class="grid3">
       <label>Hours   <input type="number" name="dur_h" min="0" value="<?= e($f['dur_h']) ?>"></label>
       <label>Minutes <input type="number" name="dur_m" min="0" max="59" value="<?= e($f['dur_m']) ?>"></label>
       <label>Seconds <input type="number" name="dur_s" min="0" max="59" value="<?= e($f['dur_s']) ?>"></label>
     </div>
-    <p class="pace">Pace: <b id="pace-out">—</b></p>
+    <label>Distance (km, optional) <input type="number" name="distance_km" min="0" step="0.01" value="<?= e($f['distance_km']) ?>"></label>
+    <p class="pace"><span id="rate-label">Pace</span>: <b id="pace-out">—</b></p>
   </div>
 
   <label>Notes (optional) <input name="notes" maxlength="255" value="<?= e($f['notes']) ?>"></label>

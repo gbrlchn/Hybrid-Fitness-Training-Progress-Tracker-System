@@ -8,6 +8,7 @@ USE hybrid_fitness;
 CREATE TABLE IF NOT EXISTS users (
   id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   username      VARCHAR(50)  NOT NULL UNIQUE,
+  nickname      VARCHAR(50)  NULL,                 -- optional display name
   email         VARCHAR(120) NOT NULL UNIQUE,
   password_hash VARCHAR(255) NOT NULL,            -- from password_hash()
   created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -26,12 +27,12 @@ CREATE TABLE IF NOT EXISTS weekly_schedule (
 -- Workout logs: ONE table, three metric types ------------------------------
 --  calisthenics  -> exercise_name, sets, reps
 --  weightlifting -> exercise_name, sets, reps, weight_kg
---  running       -> distance_km, duration_seconds   (pace is derived)
+--  cardio        -> exercise_name (activity), duration_seconds, distance_km (optional); pace/speed is derived
 -- Columns that don't apply to a type are NULL.
 CREATE TABLE IF NOT EXISTS workout_logs (
   id               INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   user_id          INT UNSIGNED NOT NULL,
-  workout_type     ENUM('calisthenics','weightlifting','running') NOT NULL,
+  workout_type     ENUM('calisthenics','weightlifting','cardio') NOT NULL,
   exercise_name    VARCHAR(100) NOT NULL,
   sets             SMALLINT UNSIGNED NULL,
   reps             SMALLINT UNSIGNED NULL,
@@ -48,13 +49,24 @@ CREATE TABLE IF NOT EXISTS workout_logs (
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS user_profiles (
   user_id          INT UNSIGNED PRIMARY KEY,
+  gender           ENUM('male','female','non_binary','prefer_not_to_say') NULL,
   height_cm        DECIMAL(5,1) NOT NULL,
   weight_kg        DECIMAL(5,1) NOT NULL,           -- current weight
   start_weight_kg  DECIMAL(5,1) NOT NULL,           -- baseline for progress bar
   target_weight_kg DECIMAL(5,1) NULL,
   goal_type        ENUM('lose_fat','build_muscle','endurance','general_fitness') NOT NULL DEFAULT 'general_fitness',
   days_per_week    TINYINT UNSIGNED NOT NULL DEFAULT 4,
-  weekly_km_goal   DECIMAL(5,1) NOT NULL DEFAULT 0,
+  weekly_cardio_min_goal SMALLINT UNSIGNED NOT NULL DEFAULT 0,   -- cardio minutes per week
   updated_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   CONSTRAINT fk_profile_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- Profile pictures: stored IN the database (resized to 256x256 JPEG by the app) ---------
+-- Kept in its own table so normal queries on `users` never load image data.
+CREATE TABLE IF NOT EXISTS user_avatars (
+  user_id    INT UNSIGNED PRIMARY KEY,
+  mime       VARCHAR(30)  NOT NULL,
+  data       MEDIUMBLOB   NOT NULL,
+  updated_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_avatar_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
