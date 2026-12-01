@@ -5,7 +5,7 @@
  * Method: compare the LAST 4 WEEKS with the 4 WEEKS BEFORE THAT.
  *   Strength      -> best estimated 1RM per lift (Epley: w * (1 + reps/30))     up >= +2%  / down <= -3%
  *   Calisthenics  -> best reps in a set per movement                            up >= +5%  / down <= -10%
- *   Running       -> average pace (faster = better) and weekly distance         pace +1.5% / -3% ; km +5% / -15%
+ *   Cardio        -> weekly minutes (+5% / -15%), plus pace for running/walking or speed for other activities (+1.5% / -3%)
  *   Consistency   -> average active days per week vs. the user's weekly target
  * Between the "up" and "down" thresholds a result counts as a PLATEAU.
  * Needs includes/bootstrap.php loaded first (uses format_pace()).
@@ -75,11 +75,11 @@ function rollup(array $items): string {
 /**
  * @param array $logs   rows from the last 84 days (workout_type, exercise_name, sets, reps, weight_kg, distance_km, duration_seconds, logged_on)
  * @param array $profile user_profiles row
- * @param array $totals  ['d' => active days all-time, 'n' => entries all-time, 'km' => total km]
+ * @param array $totals  ['d' => active days all-time, 'n' => entries all-time, 'cmin' => total cardio minutes]
  */
 function analyze_progress(array $logs, array $profile, array $totals): array {
     $today   = new DateTime(date('Y-m-d'));
-    $buckets = ['weightlifting' => [], 'calisthenics' => [], 'running' => []];
+    $buckets = ['weightlifting' => [], 'calisthenics' => [], 'cardio' => []];
     $activeAgo = [];                                   // date => days ago
     foreach ($logs as $l) {
         $ago = (int)(new DateTime($l['logged_on']))->diff($today)->days;
@@ -119,56 +119,76 @@ function analyze_progress(array $logs, array $profile, array $totals): array {
         'cols' => ['Movement', 'Best set (prev 4w)', 'Best set (last 4w)'],
         'headline' => $items ? "$up of " . count($items) . ' movements improving' : 'Log bodyweight work to unlock'];
 
-    // ---- Running: pace + weekly distance ----
-    $runs = ['prev' => [], 'recent' => []];
-    foreach ($buckets['running'] as $w) foreach (['prev', 'recent'] as $k) $runs[$k] = array_merge($runs[$k], $w[$k] ?? []);
-    $paceOf = function (array $rows): ?float {
-        $rows = array_filter($rows, fn($r) => (float)$r['distance_km'] >= 1.0);
-        $km = array_sum(array_column($rows, 'distance_km'));
-        return $km > 0 ? array_sum(array_column($rows, 'duration_seconds')) / $km : null;   // sec per km
-    };
-    $kmOf = fn(array $rows): ?float => $rows ? array_sum(array_column($rows, 'distance_km')) / 4 : null;  // km per week
+    // ---- Cardio: weekly time (all activities) + pace/speed per activity ----
     $items = [];
-    if ($runs['prev'] || $runs['recent']) {
-        $p = $paceOf($runs['prev']); $r = $paceOf($runs['recent']);
-        [$st, $pct] = compare_windows($p, $r, false, 1.5, -3.0);
-        $items[] = p_item('Average pace', $st, $pct, $p ? format_pace(1.0, (int)round($p)) : null, $r ? format_pace(1.0, (int)round($r)) : null, 'pace');
-        $p = $kmOf($runs['prev']); $r = $kmOf($runs['recent']);
-        [$st2, $pct2] = compare_windows($p, $r, true, 5.0, -15.0);
-        $items[] = p_item('Weekly distance', $st2, $pct2, $p !== null ? number_format($p, 1) . ' km' : null, $r !== null ? number_format($r, 1) . ' km' : null);
+    $cw = ['prev' => [], 'recent' => []];
+    foreach ($buckets['cardio'] as $w) foreach (['prev', 'recent'] as $k) $cw[$k] = array_merge($cw[$k], $w[$k] ?? []);
+    $minPerWeek = fn(array $rows): ?float => $rows ? array_sum(array_column($rows, 'duration_seconds')) / 60 / 4 : null;
+    if ($cw['prev'] || $cw['recent']) {
+        $p = $minPerWeek($cw['prev']); $r = $minPerWeek($cw['recent']);
+        [$st, $pct] = compare_windows($p, $r, true, 5.0, -15.0);
+        $items[] = p_item('Weekly cardio time', $st, $pct, $p !== null ? round($p) . ' min' : null, $r !== null ? round($r) . ' min' : null);
+    }
+    $timeItem = $items[0] ?? null;
+    // Pace (sec/km, lower = better) for running/walking; average speed (km/h, higher = better) for the rest.
+    $rate = function (array $rows, bool $paced): ?float {
+        $rows = array_filter($rows, fn($x) => (float)$x['distance_km'] >= 0.5);
+        $km = array_sum(array_column($rows, 'distance_km')); $sec = array_sum(array_column($rows, 'duration_seconds'));
+        if ($km <= 0 || $sec <= 0) return null;
+        return $paced ? $sec / $km : $km / ($sec / 3600);
+    };
+    foreach ($buckets['cardio'] as $act => $w) {
+        $paced = in_array($act, PACE_ACTIVITIES, true);
+        $p = $rate($w['prev'] ?? [], $paced); $r = $rate($w['recent'] ?? [], $paced);
+        if ($r === null) continue;      // switching activities is normal; overall inactivity is caught by weekly time
+        [$st, $pct] = compare_windows($p, $r, !$paced, 1.5, -3.0);
+        $fmt = fn(?float $v): ?string => $v === null ? null : ($paced ? format_pace(1.0, (int)round($v)) : number_format($v, 1) . ' km/h');
+        $items[] = p_item($act . ($paced ? ' pace' : ' speed'), $st, $pct, $fmt($p), $fmt($r), $paced ? 'pace' : null);
     }
     $items = sort_items($items);
-    $paceItem = null;
-    foreach ($items as $i) if ($i['name'] === 'Average pace') $paceItem = $i;
-    $cats['running'] = ['label' => 'Running', 'icon' => 'running', 'status' => rollup($items), 'items' => $items,
+    $cats['cardio'] = ['label' => 'Cardio', 'icon' => 'cardio', 'status' => rollup($items), 'items' => $items,
         'cols' => ['Metric', 'Previous 4 weeks', 'Last 4 weeks'],
-        'headline' => !$items ? 'Log runs to unlock'
-            : (($paceItem && $paceItem['prev'] !== '—' && $paceItem['recent'] !== '—')
-                ? 'Pace ' . $paceItem['prev'] . ' → ' . $paceItem['recent'] : STATUS_META[rollup($items)][0])];
+        'headline' => !$items ? 'Log cardio to unlock'
+            : (($timeItem && $timeItem['prev'] !== '—' && $timeItem['recent'] !== '—')
+                ? 'Weekly time ' . $timeItem['prev'] . ' → ' . $timeItem['recent'] : STATUS_META[rollup($items)][0])];
 
     // ---- Consistency: active days per week vs target ----
+    // Only days the user has actually had count against them: the clock starts at their first log or when they
+    // joined (whichever is earlier), so a brand-new user is never "behind" on a week that hasn't happened yet.
     $target = max(1, (int)$profile['days_per_week']);
     $weeks  = array_fill(0, 12, []);
     foreach ($activeAgo as $d => $ago) { $i = intdiv($ago, 7); if ($i < 12) $weeks[$i][$d] = 1; }
     $counts = array_map('count', $weeks);
-    $weeksActive = $activeAgo ? min(4, intdiv(max($activeAgo), 7) + 1) : 0;   // don't punish brand-new users
-    $avg   = $weeksActive ? array_sum(array_slice($counts, 0, $weeksActive)) / $weeksActive : 0.0;
-    $ratio = $avg / $target;
-    $items = [];
-    for ($i = 0; $i < $weeksActive; $i++) {
-        $c  = $counts[$i];
-        $st = $c >= $target ? 'progressing' : ($c >= (int)ceil($target * 0.6) ? 'plateau' : 'declining');
-        $items[] = ['name' => $i === 0 ? 'Last 7 days' : ($i * 7) . '–' . ($i * 7 + 6) . ' days ago', 'status' => $st,
-                    'prev' => "Goal: $target", 'recent' => $c . ' day' . ($c === 1 ? '' : 's'),
-                    'change' => $c >= $target ? 'Goal met' : ($st === 'plateau' ? 'Close' : 'Missed')];
+    $startAgo = $activeAgo ? max($activeAgo) : 0;
+    if ($activeAgo && !empty($totals['since'])) {
+        $startAgo = max($startAgo, (int)(new DateTime($totals['since']))->diff($today)->days);
     }
+    $span        = $activeAgo ? $startAgo + 1 : 0;                      // days of history that count (inclusive of today)
+    $weeksActive = $span ? min(4, (int)ceil($span / 7)) : 0;
+    $items = []; $total = 0; $covered = 0; $expected = 0.0;
+    for ($i = 0; $i < $weeksActive; $i++) {
+        $avail = min(7, $span - 7 * $i);                                // days of this 7-day window the user actually had
+        $need  = $avail >= 7 ? $target : max(1, (int)round($target * $avail / 7));
+        $c     = $counts[$i];
+        $total += $c; $covered += $avail; $expected += $target * $avail / 7;
+        $st = $c >= $need ? 'progressing' : ($c >= (int)ceil($need * 0.6) ? 'plateau' : 'declining');
+        $label = $i === 0 ? 'Last 7 days' : ($i * 7) . '–' . ($i * 7 + 6) . ' days ago';
+        if ($avail < 7) $label .= ' (' . $avail . ' day' . ($avail === 1 ? '' : 's') . ' so far)';
+        $items[] = ['name' => $label, 'status' => $st,
+                    'prev' => "Goal: $need", 'recent' => $c . ' day' . ($c === 1 ? '' : 's'),
+                    'change' => $c >= $need ? 'Goal met' : ($st === 'plateau' ? 'Close' : 'Missed')];
+    }
+    $ratio = $expected > 0 ? $total / $expected : 0.0;
+    $avg   = $covered > 0 ? $total / ($covered / 7) : 0.0;             // active days per full week
     if (!$activeAgo)            { $cs = 'nodata';      $cl = null; }
     elseif ($ratio >= 0.85)     { $cs = 'progressing'; $cl = 'On track'; }
+    elseif ($span < 7)          { $cs = 'building';    $cl = 'Getting started'; }   // first week: never "behind" yet
     elseif ($ratio >= 0.5)      { $cs = 'plateau';     $cl = 'Slightly behind'; }
     else                        { $cs = 'declining';   $cl = 'Falling behind'; }
+    $headline = !$activeAgo ? 'Log workouts to unlock'
+              : ($span < 7 ? $total . ' day' . ($total === 1 ? '' : 's') . ' logged so far' : number_format($avg, 1) . " of $target days / week");
     $cats['consistency'] = ['label' => 'Consistency', 'icon' => null, 'status' => $cs, 'status_label' => $cl, 'items' => $items,
-        'cols' => ['Period', 'Target', 'Trained'],
-        'headline' => $activeAgo ? number_format($avg, 1) . " of $target days / week" : 'Log workouts to unlock'];
+        'cols' => ['Period', 'Target', 'Trained'], 'headline' => $headline];
 
     // ---- Weekly streak: consecutive weeks hitting the target (current week counts if already met) ----
     $streak = 0;
@@ -178,7 +198,7 @@ function analyze_progress(array $logs, array $profile, array $totals): array {
     // ---- Form score (0-100): 40% consistency + 60% progression ----
     $w = ['progressing' => 1.0, 'building' => 0.6, 'plateau' => 0.4, 'inactive' => 0.1, 'declining' => 0.1];
     $scored = [];
-    foreach (['weightlifting', 'calisthenics', 'running'] as $k) foreach ($cats[$k]['items'] as $i) if (isset($w[$i['status']])) $scored[] = $i['status'];
+    foreach (['weightlifting', 'calisthenics', 'cardio'] as $k) foreach ($cats[$k]['items'] as $i) if (isset($w[$i['status']])) $scored[] = $i['status'];
     $prog  = $scored ? array_sum(array_map(fn($s) => $w[$s], $scored)) / count($scored) : 0.5;
     $score = (int)round(min(1, $ratio) * 40 + $prog * 60);
     $anyUp = in_array('progressing', $scored, true);
@@ -186,7 +206,7 @@ function analyze_progress(array $logs, array $profile, array $totals): array {
     $zone  = $score < 40 ? 'falling' : (($anyPl && !$anyUp) || $score < 60 ? 'plateau' : ($score < 80 ? 'healthy' : 'fire'));
 
     // ---- Level / XP (game layer) ----
-    $xp    = (int)$totals['d'] * 20 + (int)$totals['n'] * 5 + (int)floor((float)$totals['km']) * 3;
+    $xp    = (int)$totals['d'] * 20 + (int)$totals['n'] * 5 + (int)floor((float)$totals['cmin'] / 2);
     $level = (int)floor(sqrt($xp / 40)) + 1;
     $lo    = 40 * ($level - 1) ** 2; $hi = 40 * $level ** 2;
     $title = 'Rookie'; foreach (RANKS as $min => $t) if ($level >= $min) $title = $t;
@@ -230,21 +250,21 @@ function progress_advice(string $cat, string $status, array $profile): array {
         'building'    => [['Build a baseline', 'Repeat the same movements for 3 weeks so we can compare your best sets.']],
         'nodata'      => [['Log bodyweight work', 'Add calisthenics sessions (push-ups, pull-ups, dips…) to unlock progress tracking.']],
       ],
-      'running' => [
-        'progressing' => [['Raise distance gradually', 'Keep weekly mileage increases to about 10% or less.'],
-                          ['Take a down week', 'Every 3–4 weeks cut mileage by roughly 20–30% to absorb the training.'],
-                          ['Keep most runs easy', 'About 80% of your running should feel conversational.']],
-        'plateau'     => [['Add one quality session', 'One weekly interval run (e.g. 6×400 m hard with easy jogs between) or a tempo run drives pace change.'],
-                          ['Add an easy long run', 'Extend your longest run by 5–10 minutes each week to build aerobic base.'],
-                          ['Do strides', 'After an easy run, 4–6 × 20-second relaxed fast strides improve running economy.'],
-                          ['Slow down your easy days', 'Many runners run easy days too fast, which blocks progress on hard days.']],
-        'declining'   => [['Check fatigue', 'A slower pace usually means tiredness, heat, poor sleep or too many hard days in a row.'],
-                          ['Run more easy, not more hard', 'Add easy volume gradually and keep at most one or two hard sessions a week.'],
-                          ['Take a recovery week', 'Reduce mileage by around 30% for a week, then rebuild. If anything hurts, rest and get advice.']],
-        'inactive'    => [['Return gently', 'Start with short easy runs (20–30 minutes) 2–3 times a week and increase slowly.'],
-                          ['Walk-run if needed', 'Alternating running and walking is a safe way back.']],
-        'building'    => [['Build a baseline', 'Keep logging runs for 4 weeks so we can compare pace and weekly distance.']],
-        'nodata'      => [['Log your first runs', 'Add distance and time to unlock pace and mileage tracking.']],
+      'cardio' => [
+        'progressing' => [['Raise weekly time gradually', 'Increase your total cardio time by about 10% or less per week.'],
+                          ['Take a down week', 'Every 3–4 weeks cut your cardio time by roughly 20–30% to absorb the training.'],
+                          ['Keep most sessions easy', 'About 80% of your cardio should feel conversational, with one harder session at most.']],
+        'plateau'     => [['Add one interval session', 'Once a week try intervals in any activity you like (e.g. 6 × 1 minute hard with 2 minutes easy).'],
+                          ['Extend one easy session', 'Make your longest session 5–10 minutes longer each week to build your aerobic base.'],
+                          ['Cross-train', 'Swap one session for a different activity (cycling, swimming, rowing) for variety with less impact.'],
+                          ['Slow down your easy days', 'Easy days that are too fast block progress on hard days. You should be able to hold a conversation.']],
+        'declining'   => [['Check fatigue', 'Slower pace or less time usually means tiredness, heat, poor sleep or too many hard days in a row.'],
+                          ['Add easy volume, not intensity', 'Rebuild with easy sessions and keep at most one or two hard efforts a week.'],
+                          ['Take a recovery week', 'Reduce cardio time by around 30% for a week, then rebuild. If anything hurts, rest and get advice.']],
+        'inactive'    => [['Return gently', 'Start with 20–30 minute easy sessions 2–3 times a week and increase slowly.'],
+                          ['Use low-impact options', 'Walking, easy cycling or swimming are safe ways back in.']],
+        'building'    => [['Build a baseline', 'Keep logging cardio for 4 weeks so we can compare your weekly time and pace or speed.']],
+        'nodata'      => [['Log your first cardio sessions', 'Add the activity and duration (distance is optional) to unlock cardio tracking.']],
       ],
       'consistency' => [
         'progressing' => [['Protect the habit', 'Keep your sessions at fixed times and don’t skip recovery days.'],
@@ -273,8 +293,8 @@ function overall_advice(string $zone, array $profile): array {
     $G = [
       'lose_fat'        => ['Goal tip · Lose fat', 'Holding your strength while your weight drops is a win. If lifts fall quickly, ease your calorie deficit slightly and keep protein up.'],
       'build_muscle'    => ['Goal tip · Build muscle', 'Muscle comes from progressive overload plus enough food and sleep. If you’re stuck, add weekly sets before adding weight.'],
-      'endurance'       => ['Goal tip · Endurance', 'Build weekly distance gradually (no more than ~10% per week) and keep most runs easy.'],
-      'general_fitness' => ['Goal tip · General fitness', 'Keep a balance of lifting, bodyweight work and running rather than letting one slip.'],
+      'endurance'       => ['Goal tip · Endurance', 'Build weekly cardio time gradually (no more than ~10% per week) and keep most sessions easy.'],
+      'general_fitness' => ['Goal tip · General fitness', 'Keep a balance of lifting, bodyweight work and cardio rather than letting one slip.'],
     ];
     $adv = $Z[$zone] ?? [];
     if (isset($G[$profile['goal_type']])) $adv[] = $G[$profile['goal_type']];

@@ -14,6 +14,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         session_regenerate_id(true);               // prevent session fixation
         $_SESSION['user_id']  = (int)$user['id'];
         $_SESSION['username'] = $user['username'];
+        refresh_user_session($pdo, (int)$user['id']);
         header('Location: dashboard.php'); exit;
     }
     $error = 'Invalid credentials.';              // deliberately vague
